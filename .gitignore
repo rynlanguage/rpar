@@ -1,0 +1,6 @@
+build/
+.ryn/
+/ryn.lock
+*.obj
+*.o
+*.exe

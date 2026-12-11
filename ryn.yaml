@@ -1,0 +1,6 @@
+name: rpar
+version: 0.1.1
+owner: v3nn7
+dependencies: {}
+build:
+  optimize: speed

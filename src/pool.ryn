@@ -1,0 +1,273 @@
+// Persistent thread pool (`rpar::pool::ThreadPool`) with zero per-dispatch thread spawn overhead.
+
+use std::sync
+use rpar::par
+
+#[repr(C)]
+struct PoolShared {
+    next_item: u64,
+    mutex_raw: *u8,
+    work_cv_raw: *u8,
+    done_cv_raw: *u8,
+    generation: u64,
+    active_workers: u64,
+    shutdown: u64,
+    is_chunk_mode: u64,
+    start: u64,
+    end: u64,
+    grain: u64,
+    worker: *u8,
+    ctx: *u8,
+}
+
+fun run_pool_job(sh: *PoolShared) {
+    when sh.is_chunk_mode != (0 as u64) {
+        w := sh.worker as par::ChunkWorker
+        loop {
+            from := __atomic_add64(sh as *u8, sh.grain)
+            when from >= sh.end { break }
+            mut to := from + sh.grain
+            when to > sh.end { to = sh.end }
+            w(from, to, sh.ctx)
+        }
+    } else {
+        w := sh.worker as par::RangeWorker
+        loop {
+            off := __atomic_add64(sh as *u8, sh.grain)
+            from := sh.start + off
+            when from >= sh.end { break }
+            mut to := from + sh.grain
+            when to > sh.end { to = sh.end }
+            mut i := from
+            while i < to {
+                w(i, sh.ctx)
+                i += (1 as u64)
+            }
+        }
+    }
+}
+
+fun pool_worker_entry(raw: *u8) -> *u8 {
+    sh := raw as *PoolShared
+    mut seen_gen: u64 = 0
+    loop {
+        __sync_mutex_lock(sh.mutex_raw)
+        while sh.generation == seen_gen && sh.shutdown == (0 as u64) {
+            __sync_condvar_wait(sh.work_cv_raw, sh.mutex_raw)
+        }
+        when sh.shutdown != (0 as u64) {
+            __sync_mutex_unlock(sh.mutex_raw)
+            break
+        }
+        seen_gen = sh.generation
+        __sync_mutex_unlock(sh.mutex_raw)
+
+        run_pool_job(sh)
+
+        __sync_mutex_lock(sh.mutex_raw)
+        sh.active_workers -= (1 as u64)
+        when sh.active_workers == (0 as u64) {
+            __sync_condvar_signal(sh.done_cv_raw)
+        }
+        __sync_mutex_unlock(sh.mutex_raw)
+    }
+    return 0 as *u8
+}
+
+pub struct ThreadPool {
+    shared: *u8,
+    mutex: sync::Mutex,
+    work_cv: sync::Condvar,
+    done_cv: sync::Condvar,
+    handles: Vec<sync::JoinHandle>,
+    n_threads: u32,
+    stopped: bool,
+}
+
+extend ThreadPool {
+    pub fun new(threads: u32) -> ThreadPool {
+        n := when threads < (1 as u32) { 1 as u32 } else { threads }
+        mu := sync::Mutex::new()
+        wcv := sync::Condvar::new()
+        dcv := sync::Condvar::new()
+        mu_raw := mu.raw()
+        wcv_raw := wcv.raw()
+        dcv_raw := dcv.raw()
+
+        sh_mem := par::alloc_zero(1 as u64, sizeof(PoolShared))
+        sh := sh_mem as *PoolShared
+        sh.mutex_raw = mu_raw
+        sh.work_cv_raw = wcv_raw
+        sh.done_cv_raw = dcv_raw
+
+        mut pool := ThreadPool {
+            shared: sh_mem,
+            mutex: mu,
+            work_cv: wcv,
+            done_cv: dcv,
+            handles: Vec<sync::JoinHandle>(),
+            n_threads: n,
+            stopped: false,
+        }
+
+        mut t: u32 = 1
+        while t < n {
+            pool.handles.push(sync::JoinHandle::spawn(pool_worker_entry, sh_mem))
+            t += (1 as u32)
+        }
+        return pool
+    }
+
+    pub fun auto() -> ThreadPool {
+        return ThreadPool::new(par::default_threads())
+    }
+
+    pub fun threads(self) -> u32 => self.n_threads
+
+    pub fun for_range(self, start: u64, end: u64, worker: par::RangeWorker, ctx: *u8) {
+        when self.stopped || end <= start { return }
+        total := end - start
+        when self.n_threads <= (1 as u32) || total <= (1 as u64) {
+            mut i := start
+            while i < end {
+                worker(i, ctx)
+                i += (1 as u64)
+            }
+            return
+        }
+
+        mut grain := total / ((self.n_threads as u64) * (8 as u64))
+        when grain < (1 as u64) { grain = 1 as u64 }
+
+        sh := self.shared as *PoolShared
+        __sync_mutex_lock(sh.mutex_raw)
+        sh.next_item = 0 as u64
+        sh.is_chunk_mode = 0 as u64
+        sh.start = start
+        sh.end = end
+        sh.grain = grain
+        sh.worker = worker as *u8
+        sh.ctx = ctx
+        sh.active_workers = self.handles.len()
+        sh.generation += (1 as u64)
+        __sync_condvar_broadcast(sh.work_cv_raw)
+        __sync_mutex_unlock(sh.mutex_raw)
+
+        run_pool_job(sh)
+
+        __sync_mutex_lock(sh.mutex_raw)
+        while sh.active_workers > (0 as u64) {
+            __sync_condvar_wait(sh.done_cv_raw, sh.mutex_raw)
+        }
+        __sync_mutex_unlock(sh.mutex_raw)
+    }
+
+    pub fun for_chunks(self, total: u64, chunk_size: u64, worker: par::ChunkWorker, ctx: *u8) {
+        when self.stopped || total == (0 as u64) { return }
+        cs := when chunk_size == (0 as u64) { 1 as u64 } else { chunk_size }
+        when self.n_threads <= (1 as u32) {
+            mut from: u64 = 0
+            while from < total {
+                mut to := from + cs
+                when to > total { to = total }
+                worker(from, to, ctx)
+                from = to
+            }
+            return
+        }
+
+        sh := self.shared as *PoolShared
+        __sync_mutex_lock(sh.mutex_raw)
+        sh.next_item = 0 as u64
+        sh.is_chunk_mode = 1 as u64
+        sh.start = 0 as u64
+        sh.end = total
+        sh.grain = cs
+        sh.worker = worker as *u8
+        sh.ctx = ctx
+        sh.active_workers = self.handles.len()
+        sh.generation += (1 as u64)
+        __sync_condvar_broadcast(sh.work_cv_raw)
+        __sync_mutex_unlock(sh.mutex_raw)
+
+        run_pool_job(sh)
+
+        __sync_mutex_lock(sh.mutex_raw)
+        while sh.active_workers > (0 as u64) {
+            __sync_condvar_wait(sh.done_cv_raw, sh.mutex_raw)
+        }
+        __sync_mutex_unlock(sh.mutex_raw)
+    }
+
+    pub fun shutdown(mut self) {
+        when self.stopped { return }
+        self.stopped = true
+        when !pointer_is_null(self.shared) {
+            sh := self.shared as *PoolShared
+            __sync_mutex_lock(sh.mutex_raw)
+            sh.shutdown = 1 as u64
+            __sync_condvar_broadcast(sh.work_cv_raw)
+            __sync_mutex_unlock(sh.mutex_raw)
+            mut i: u64 = 0
+            while i < self.handles.len() {
+                _ := __sync_join_wait(self.handles[i].record)
+                i += (1 as u64)
+            }
+            par::free_mem(self.shared)
+            self.shared = 0 as *u8
+        }
+    }
+}
+
+fun test_pool_add_one(i: u64, buf: *u8) {
+    p := ((buf as u64) + i * (4 as u64)) as *u32
+    *p = *p + (10 as u32)
+}
+
+#[repr(C)]
+struct PoolReproCtx {
+    buf: u64,
+    val: u64,
+}
+
+fun test_pool_ctx_worker(i: u64, raw: *u8) {
+    c := raw as *PoolReproCtx
+    p := (c.buf + i * (4 as u64)) as *u32
+    *p = (c.val + i) as u32
+}
+
+#[test]
+fun test_thread_pool_reuse() {
+    mut pool := ThreadPool::new(4 as u32)
+    n: u64 = 512
+    buf := par::alloc_zero(n, 4 as u64)
+    pool.for_range(0 as u64, n, test_pool_add_one, buf)
+    pool.for_range(0 as u64, n, test_pool_add_one, buf)
+    mut i: u64 = 0
+    while i < n {
+        p := ((buf as u64) + i * (4 as u64)) as *u32
+        assert(*p == (20 as u32))
+        i += (1 as u64)
+    }
+    par::free_mem(buf)
+    pool.shutdown()
+
+    // Inline (&raw mut ctx) on #[repr(C)] struct with ThreadPool(1) and ThreadPool(4)
+    mut tp1 := ThreadPool::new(1 as u32)
+    m1 := par::alloc_zero(256 as u64, 4 as u64)
+    mut ctx1 := PoolReproCtx { buf: m1 as u64, val: 5 as u64 }
+    tp1.for_range(0 as u64, 256 as u64, test_pool_ctx_worker, (&raw mut ctx1) as *u8)
+    assert(*(m1 as *u32) == (5 as u32))
+    assert(*(((m1 as u64) + (255 as u64) * (4 as u64)) as *u32) == (260 as u32))
+    par::free_mem(m1)
+    tp1.shutdown()
+
+    mut tp4 := ThreadPool::new(4 as u32)
+    m4 := par::alloc_zero(256 as u64, 4 as u64)
+    mut ctx4 := PoolReproCtx { buf: m4 as u64, val: 10 as u64 }
+    tp4.for_range(0 as u64, 256 as u64, test_pool_ctx_worker, (&raw mut ctx4) as *u8)
+    assert(*(m4 as *u32) == (10 as u32))
+    assert(*(((m4 as u64) + (255 as u64) * (4 as u64)) as *u32) == (265 as u32))
+    par::free_mem(m4)
+    tp4.shutdown()
+}

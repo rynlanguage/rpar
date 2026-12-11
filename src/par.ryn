@@ -1,0 +1,518 @@
+// Rayon-style data parallelism (`rpar::par`): for_range, for_chunks, join, map, reduce.
+// Uses dynamic atomic work-stealing chunks across CPU cores + the calling thread.
+
+use std::sync
+use std::system
+
+type SysInfoFn = extern "C" fun(*u8)
+
+extern "C" fun calloc(count: u64, size: u64) -> *u8;
+extern "C" fun free(block: *u8);
+
+pub fun alloc_zero(count: u64, size: u64) -> *u8 {
+    return calloc(count, size)
+}
+
+pub fun free_mem(block: *u8) {
+    free(block)
+}
+pub type RangeWorker = extern "C" fun(u64, *u8)
+pub type ChunkWorker = extern "C" fun(u64, u64, *u8)
+pub type TaskFn = extern "C" fun(*u8) -> *u8
+pub type MapI64Fn = extern "C" fun(u64, *u8) -> i64
+pub type MapF64Fn = extern "C" fun(u64, *u8) -> f64
+pub type ReduceI64Fn = extern "C" fun(i64, i64) -> i64
+pub type ReduceF64Fn = extern "C" fun(f64, f64) -> f64
+
+pub struct JoinPair {
+    pub a: *u8,
+    pub b: *u8,
+}
+
+#[repr(C)]
+struct RangeState {
+    next: u64,
+    start: u64,
+    end: u64,
+    grain: u64,
+    worker: *u8,
+    ctx: *u8,
+}
+
+#[repr(C)]
+struct ChunkState {
+    next: u64,
+    total: u64,
+    chunk_size: u64,
+    worker: *u8,
+    ctx: *u8,
+}
+
+fun range_thread_entry(arg: *u8) -> *u8 {
+    st := arg as *RangeState
+    worker := st.worker as RangeWorker
+    next_ptr := arg
+    loop {
+        off := __atomic_add64(next_ptr, st.grain)
+        from := st.start + off
+        when from >= st.end { break }
+        mut to := from + st.grain
+        when to > st.end { to = st.end }
+        mut i := from
+        while i < to {
+            worker(i, st.ctx)
+            i += (1 as u64)
+        }
+    }
+    return 0 as *u8
+}
+
+fun chunk_thread_entry(arg: *u8) -> *u8 {
+    st := arg as *ChunkState
+    worker := st.worker as ChunkWorker
+    next_ptr := arg
+    loop {
+        from := __atomic_add64(next_ptr, st.chunk_size)
+        when from >= st.total { break }
+        mut to := from + st.chunk_size
+        when to > st.total { to = st.total }
+        worker(from, to, st.ctx)
+    }
+    return 0 as *u8
+}
+
+pub fun default_threads() -> u32 {
+    when system::os() == "windows" {
+        k32 := load_library("kernel32.dll")
+        when !pointer_is_null(k32) {
+            info_fn := load_symbol(k32, "GetSystemInfo") as SysInfoFn
+            buf := calloc(1 as u64, 64 as u64)
+            info_fn(buf)
+            p := ((buf as u64) + (32 as u64)) as *u32
+            n := *p
+            free(buf)
+            unload_library(k32)
+            when n > (0 as u32) { return n }
+        }
+    }
+    return 8 as u32
+}
+
+pub fun for_range_threads(threads: u32, start: u64, end: u64, worker: RangeWorker, ctx: *u8) {
+    when end <= start { return }
+    total := end - start
+    mut n_threads := when threads == (0 as u32) { 1 as u32 } else { threads }
+    when (n_threads as u64) > total {
+        n_threads = total as u32
+    }
+    when n_threads <= (1 as u32) {
+        mut i := start
+        while i < end {
+            worker(i, ctx)
+            i += (1 as u64)
+        }
+        return
+    }
+
+    mut grain := total / ((n_threads as u64) * (8 as u64))
+    when grain < (1 as u64) { grain = 1 as u64 }
+
+    mem := calloc(1 as u64, sizeof(RangeState))
+    st := mem as *RangeState
+    st.next = 0 as u64
+    st.start = start
+    st.end = end
+    st.grain = grain
+    st.worker = worker as *u8
+    st.ctx = ctx
+
+    mut handles := Vec<sync::JoinHandle>()
+    mut t: u32 = 1
+    while t < n_threads {
+        handles.push(sync::JoinHandle::spawn(range_thread_entry, mem))
+        t += (1 as u32)
+    }
+    _ := range_thread_entry(mem)
+
+    mut hi: u64 = 0
+    while hi < handles.len() {
+        _ := __sync_join_wait(handles[hi].record)
+        hi += (1 as u64)
+    }
+    free(mem)
+}
+
+pub fun for_range(start: u64, end: u64, worker: RangeWorker, ctx: *u8) {
+    for_range_threads(default_threads(), start, end, worker, ctx)
+}
+
+pub fun for_chunks_threads(threads: u32, total: u64, chunk_size: u64, worker: ChunkWorker, ctx: *u8) {
+    when total == (0 as u64) { return }
+    cs := when chunk_size == (0 as u64) { 1 as u64 } else { chunk_size }
+    chunks := (total + cs - (1 as u64)) / cs
+    mut n_threads := when threads == (0 as u32) { 1 as u32 } else { threads }
+    when (n_threads as u64) > chunks {
+        n_threads = chunks as u32
+    }
+    when n_threads <= (1 as u32) {
+        mut from: u64 = 0
+        while from < total {
+            mut to := from + cs
+            when to > total { to = total }
+            worker(from, to, ctx)
+            from = to
+        }
+        return
+    }
+
+    mem := calloc(1 as u64, sizeof(ChunkState))
+    st := mem as *ChunkState
+    st.next = 0 as u64
+    st.total = total
+    st.chunk_size = cs
+    st.worker = worker as *u8
+    st.ctx = ctx
+
+    mut handles := Vec<sync::JoinHandle>()
+    mut t: u32 = 1
+    while t < n_threads {
+        handles.push(sync::JoinHandle::spawn(chunk_thread_entry, mem))
+        t += (1 as u32)
+    }
+    _ := chunk_thread_entry(mem)
+
+    mut hi: u64 = 0
+    while hi < handles.len() {
+        _ := __sync_join_wait(handles[hi].record)
+        hi += (1 as u64)
+    }
+    free(mem)
+}
+
+pub fun for_chunks(total: u64, chunk_size: u64, worker: ChunkWorker, ctx: *u8) {
+    for_chunks_threads(default_threads(), total, chunk_size, worker, ctx)
+}
+
+pub fun join(fn_a: TaskFn, ctx_a: *u8, fn_b: TaskFn, ctx_b: *u8) -> JoinPair {
+    h := sync::JoinHandle::spawn(fn_a, ctx_a)
+    res_b := fn_b(ctx_b)
+    res_a := h.join()
+    return JoinPair { a: res_a, b: res_b }
+}
+
+#[repr(C)]
+struct MapI64Ctx {
+    mapper: *u8,
+    user_ctx: *u8,
+    out_ptr: *u8,
+}
+
+fun map_i64_worker(i: u64, raw: *u8) {
+    c := raw as *MapI64Ctx
+    mapper := c.mapper as MapI64Fn
+    val := mapper(i, c.user_ctx)
+    dst := ((c.out_ptr as u64) + i * (8 as u64)) as *i64
+    *dst = val
+}
+
+pub fun map_i64(count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64> {
+    mut out := Vec<i64>()
+    when count == (0 as u64) { return out }
+    buf := calloc(count, 8 as u64)
+    mc_mem := calloc(1 as u64, sizeof(MapI64Ctx))
+    mc := mc_mem as *MapI64Ctx
+    mc.mapper = mapper as *u8
+    mc.user_ctx = ctx
+    mc.out_ptr = buf
+
+    for_range(0 as u64, count, map_i64_worker, mc_mem)
+
+    mut i: u64 = 0
+    while i < count {
+        p := ((buf as u64) + i * (8 as u64)) as *i64
+        out.push(*p)
+        i += (1 as u64)
+    }
+    free(mc_mem)
+    free(buf)
+    return out
+}
+
+#[repr(C)]
+struct MapF64Ctx {
+    mapper: *u8,
+    user_ctx: *u8,
+    out_ptr: *u8,
+}
+
+fun map_f64_worker(i: u64, raw: *u8) {
+    c := raw as *MapF64Ctx
+    mapper := c.mapper as MapF64Fn
+    val := mapper(i, c.user_ctx)
+    dst := ((c.out_ptr as u64) + i * (8 as u64)) as *f64
+    *dst = val
+}
+
+pub fun map_f64(count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64> {
+    mut out := Vec<f64>()
+    when count == (0 as u64) { return out }
+    buf := calloc(count, 8 as u64)
+    mc_mem := calloc(1 as u64, sizeof(MapF64Ctx))
+    mc := mc_mem as *MapF64Ctx
+    mc.mapper = mapper as *u8
+    mc.user_ctx = ctx
+    mc.out_ptr = buf
+
+    for_range(0 as u64, count, map_f64_worker, mc_mem)
+
+    mut i: u64 = 0
+    while i < count {
+        p := ((buf as u64) + i * (8 as u64)) as *f64
+        out.push(*p)
+        i += (1 as u64)
+    }
+    free(mc_mem)
+    free(buf)
+    return out
+}
+
+#[repr(C)]
+struct ReduceI64State {
+    next_chunk: u64,
+    total: u64,
+    grain: u64,
+    identity: i64,
+    mapper: *u8,
+    reducer: *u8,
+    user_ctx: *u8,
+}
+
+#[repr(C)]
+struct ReduceI64ThreadArg {
+    state: *ReduceI64State,
+    slot: *i64,
+}
+
+fun reduce_i64_entry(raw: *u8) -> *u8 {
+    arg := raw as *ReduceI64ThreadArg
+    st := arg.state
+    mapper := st.mapper as MapI64Fn
+    reducer := st.reducer as ReduceI64Fn
+    mut acc := st.identity
+    loop {
+        from := __atomic_add64(st as *u8, st.grain)
+        when from >= st.total { break }
+        mut to := from + st.grain
+        when to > st.total { to = st.total }
+        mut i := from
+        while i < to {
+            acc = reducer(acc, mapper(i, st.user_ctx))
+            i += (1 as u64)
+        }
+    }
+    *(arg.slot) = acc
+    return 0 as *u8
+}
+
+pub fun reduce_i64(count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64 {
+    when count == (0 as u64) { return identity }
+    mut n_threads := default_threads()
+    when (n_threads as u64) > count { n_threads = count as u32 }
+    mut grain := count / ((n_threads as u64) * (8 as u64))
+    when grain < (1 as u64) { grain = 1 as u64 }
+
+    st_mem := calloc(1 as u64, sizeof(ReduceI64State))
+    st := st_mem as *ReduceI64State
+    st.next_chunk = 0 as u64
+    st.total = count
+    st.grain = grain
+    st.identity = identity
+    st.mapper = mapper as *u8
+    st.reducer = reducer as *u8
+    st.user_ctx = ctx
+
+    slots := calloc(n_threads as u64, 8 as u64)
+    args := calloc(n_threads as u64, sizeof(ReduceI64ThreadArg))
+
+    mut handles := Vec<sync::JoinHandle>()
+    mut t: u32 = 0
+    while t < n_threads {
+        arg_ptr := ((args as u64) + (t as u64) * sizeof(ReduceI64ThreadArg)) as *ReduceI64ThreadArg
+        arg_ptr.state = st
+        arg_ptr.slot = ((slots as u64) + (t as u64) * (8 as u64)) as *i64
+        when t > (0 as u32) {
+            handles.push(sync::JoinHandle::spawn(reduce_i64_entry, arg_ptr as *u8))
+        }
+        t += (1 as u32)
+    }
+
+    _ := reduce_i64_entry(args)
+
+    mut hi: u64 = 0
+    while hi < handles.len() {
+        _ := __sync_join_wait(handles[hi].record)
+        hi += (1 as u64)
+    }
+
+    mut total := identity
+    t = 0
+    while t < n_threads {
+        sp := ((slots as u64) + (t as u64) * (8 as u64)) as *i64
+        total = reducer(total, *sp)
+        t += (1 as u32)
+    }
+
+    free(args)
+    free(slots)
+    free(st_mem)
+    return total
+}
+
+#[repr(C)]
+struct ReduceF64State {
+    next_chunk: u64,
+    total: u64,
+    grain: u64,
+    identity: f64,
+    mapper: *u8,
+    reducer: *u8,
+    user_ctx: *u8,
+}
+
+#[repr(C)]
+struct ReduceF64ThreadArg {
+    state: *ReduceF64State,
+    slot: *f64,
+}
+
+fun reduce_f64_entry(raw: *u8) -> *u8 {
+    arg := raw as *ReduceF64ThreadArg
+    st := arg.state
+    mapper := st.mapper as MapF64Fn
+    reducer := st.reducer as ReduceF64Fn
+    mut acc := st.identity
+    loop {
+        from := __atomic_add64(st as *u8, st.grain)
+        when from >= st.total { break }
+        mut to := from + st.grain
+        when to > st.total { to = st.total }
+        mut i := from
+        while i < to {
+            acc = reducer(acc, mapper(i, st.user_ctx))
+            i += (1 as u64)
+        }
+    }
+    *(arg.slot) = acc
+    return 0 as *u8
+}
+
+pub fun reduce_f64(count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64 {
+    when count == (0 as u64) { return identity }
+    mut n_threads := default_threads()
+    when (n_threads as u64) > count { n_threads = count as u32 }
+    mut grain := count / ((n_threads as u64) * (8 as u64))
+    when grain < (1 as u64) { grain = 1 as u64 }
+
+    st_mem := calloc(1 as u64, sizeof(ReduceF64State))
+    st := st_mem as *ReduceF64State
+    st.next_chunk = 0 as u64
+    st.total = count
+    st.grain = grain
+    st.identity = identity
+    st.mapper = mapper as *u8
+    st.reducer = reducer as *u8
+    st.user_ctx = ctx
+
+    slots := calloc(n_threads as u64, 8 as u64)
+    args := calloc(n_threads as u64, sizeof(ReduceF64ThreadArg))
+
+    mut handles := Vec<sync::JoinHandle>()
+    mut t: u32 = 0
+    while t < n_threads {
+        arg_ptr := ((args as u64) + (t as u64) * sizeof(ReduceF64ThreadArg)) as *ReduceF64ThreadArg
+        arg_ptr.state = st
+        arg_ptr.slot = ((slots as u64) + (t as u64) * (8 as u64)) as *f64
+        when t > (0 as u32) {
+            handles.push(sync::JoinHandle::spawn(reduce_f64_entry, arg_ptr as *u8))
+        }
+        t += (1 as u32)
+    }
+
+    _ := reduce_f64_entry(args)
+
+    mut hi: u64 = 0
+    while hi < handles.len() {
+        _ := __sync_join_wait(handles[hi].record)
+        hi += (1 as u64)
+    }
+
+    mut total := identity
+    t = 0
+    while t < n_threads {
+        sp := ((slots as u64) + (t as u64) * (8 as u64)) as *f64
+        total = reducer(total, *sp)
+        t += (1 as u32)
+    }
+
+    free(args)
+    free(slots)
+    free(st_mem)
+    return total
+}
+
+fun test_square_map(i: u64, _ctx: *u8) -> i64 {
+    x := i as i64
+    return x * x
+}
+
+fun test_add_i64(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fun test_chunk_fill(from: u64, to: u64, buf: *u8) {
+    mut i := from
+    while i < to {
+        p := ((buf as u64) + i * (4 as u64)) as *u32
+        *p = (i as u32) * (2 as u32) + (1 as u32)
+        i += (1 as u64)
+    }
+}
+
+fun test_task_a(arg: *u8) -> *u8 {
+    return (((arg as u64) + (10 as u64)) as *u8)
+}
+
+fun test_task_b(arg: *u8) -> *u8 {
+    return (((arg as u64) + (20 as u64)) as *u8)
+}
+
+#[test]
+fun test_rpar_for_chunks_join_map_reduce() {
+    // 1. par::for_chunks
+    n: u64 = 1000
+    buf := calloc(n, 4 as u64)
+    for_chunks(n, 64 as u64, test_chunk_fill, buf)
+    mut i: u64 = 0
+    while i < n {
+        p := ((buf as u64) + i * (4 as u64)) as *u32
+        assert(*p == ((i as u32) * (2 as u32) + (1 as u32)))
+        i += (1 as u64)
+    }
+    free(buf)
+
+    // 2. par::map_i64
+    squares := map_i64(200 as u64, test_square_map, 0 as *u8)
+    assert(squares.len() == (200 as u64))
+    assert(squares[0] == (0 as i64))
+    assert(squares[12] == (144 as i64))
+    assert(squares[199] == (39601 as i64))
+
+    // 3. par::reduce_i64: sum(0..100) = 99*100/2 = 4950; sum of squares 0..9 = 285
+    sum_sq := reduce_i64(10 as u64, test_square_map, 0 as i64, test_add_i64, 0 as *u8)
+    assert(sum_sq == (285 as i64))
+
+    // 4. par::join
+    pair := join(test_task_a, 5 as *u8, test_task_b, 7 as *u8)
+    assert((pair.a as u64) == (15 as u64))
+    assert((pair.b as u64) == (27 as u64))
+}
