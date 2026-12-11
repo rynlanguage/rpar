@@ -10,7 +10,7 @@ Add `rpar` to your `ryn.yaml`:
 
 ```yaml
 dependencies:
-  rpar: "0.1.2"
+  rpar: "0.1.3"
 ```
 
 ## Modules

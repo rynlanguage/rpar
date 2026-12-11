@@ -8,7 +8,7 @@ Add `rpar` to your `ryn.yaml`:
 
 ```yaml
 dependencies:
-  rpar: "0.1.2"
+  rpar: "0.1.3"
 ```
 
 ## Worker Callback ABI
@@ -25,5 +25,5 @@ All worker callbacks passed to `rpar` must be declared with `extern "C" fun(...)
 
 ## Guides
 
-- [Parallel Primitives (`rpar::par`)](parallel-primitives.md)
-- [Persistent Thread Pool (`rpar::pool`)](thread-pool.md)
+- [Parallel Primitives (`rpar::par`)](docs/parallel-primitives.md)
+- [Persistent Thread Pool (`rpar::pool`)](docs/thread-pool.md)
