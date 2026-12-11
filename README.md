@@ -131,6 +131,12 @@ fun main() {
 - `pool.for_chunks(total: u64, chunk_size: u64, worker: par::ChunkWorker, ctx: *u8)`
 - `pool.shutdown()`
 
+## Documentation
+
+- [Getting Started](docs/getting-started.md)
+- [Parallel Primitives (`rpar::par`)](docs/parallel-primitives.md)
+- [Persistent Thread Pool (`rpar::pool`)](docs/thread-pool.md)
+
 ## License
 
 Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE).
