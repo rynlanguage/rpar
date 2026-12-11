@@ -8,7 +8,7 @@ Add `rpar` to your `ryn.yaml`:
 
 ```yaml
 dependencies:
-  rpar: "0.1.1"
+  rpar: "0.1.2"
 ```
 
 ## Worker Callback ABI
