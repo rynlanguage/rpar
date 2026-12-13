@@ -1,6 +1,8 @@
 name: rpar
-version: 0.1.4
+version: 0.1.5
 owner: v3nn7
+description: Rayon-style data parallelism and a persistent thread pool for Ryn
+license: MPL-2.0
 dependencies: {}
 build:
   optimize: speed
