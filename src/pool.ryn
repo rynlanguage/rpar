@@ -74,6 +74,112 @@ fun pool_worker_entry(raw: *u8) -> *u8 {
     return 0 as *u8
 }
 
+#[repr(C)]
+struct PoolMapCtx {
+    mapper: *u8,
+    user_ctx: *u8,
+    out_ptr: *u8,
+}
+
+fun pool_map_i64_worker(i: u64, raw: *u8) {
+    c := raw as *PoolMapCtx
+    mapper := c.mapper as par::MapI64Fn
+    val := mapper(i, c.user_ctx)
+    dst := ((c.out_ptr as u64) + i * (8 as u64)) as *i64
+    *dst = val
+}
+
+fun pool_map_f64_worker(i: u64, raw: *u8) {
+    c := raw as *PoolMapCtx
+    mapper := c.mapper as par::MapF64Fn
+    val := mapper(i, c.user_ctx)
+    dst := ((c.out_ptr as u64) + i * (8 as u64)) as *f64
+    *dst = val
+}
+
+#[repr(C)]
+struct PoolReduceI64Ctx {
+    mapper: *u8,
+    reducer: *u8,
+    user_ctx: *u8,
+    identity: i64,
+    slots: *u8,
+    grain: u64,
+}
+
+fun pool_reduce_i64_chunk(from: u64, to: u64, raw: *u8) {
+    c := raw as *PoolReduceI64Ctx
+    mapper := c.mapper as par::MapI64Fn
+    reducer := c.reducer as par::ReduceI64Fn
+    mut acc := c.identity
+    mut i := from
+    while i < to {
+        acc = reducer(acc, mapper(i, c.user_ctx))
+        i += (1 as u64)
+    }
+    slot := ((c.slots as u64) + (from / c.grain) * (8 as u64)) as *i64
+    *slot = acc
+}
+
+#[repr(C)]
+struct PoolReduceF64Ctx {
+    mapper: *u8,
+    reducer: *u8,
+    user_ctx: *u8,
+    identity: f64,
+    slots: *u8,
+    grain: u64,
+}
+
+fun pool_reduce_f64_chunk(from: u64, to: u64, raw: *u8) {
+    c := raw as *PoolReduceF64Ctx
+    mapper := c.mapper as par::MapF64Fn
+    reducer := c.reducer as par::ReduceF64Fn
+    mut acc := c.identity
+    mut i := from
+    while i < to {
+        acc = reducer(acc, mapper(i, c.user_ctx))
+        i += (1 as u64)
+    }
+    slot := ((c.slots as u64) + (from / c.grain) * (8 as u64)) as *f64
+    *slot = acc
+}
+
+#[repr(C)]
+struct PoolSearchCtx {
+    pred: *u8,
+    user_ctx: *u8,
+    best: u64,
+}
+
+fun pool_search_worker(i: u64, raw: *u8) {
+    c := raw as *PoolSearchCtx
+    best_ptr := ((raw as u64) + (16 as u64)) as *u8
+    when i >= __atomic_load64(best_ptr) { return }
+    pred := c.pred as par::PredI64Fn
+    when pred(i, c.user_ctx) != (0 as i64) {
+        mut cur := __atomic_load64(best_ptr)
+        while i < cur {
+            prev := __atomic_cas64(best_ptr, cur, i)
+            when prev == cur { break }
+            cur = prev
+        }
+    }
+}
+
+#[repr(C)]
+struct PoolNegPredCtx {
+    pred: *u8,
+    user_ctx: *u8,
+}
+
+fun pool_neg_pred(i: u64, raw: *u8) -> i64 {
+    c := raw as *PoolNegPredCtx
+    p := c.pred as par::PredI64Fn
+    when p(i, c.user_ctx) != (0 as i64) { return (0 as i64) }
+    return (1 as i64)
+}
+
 pub struct ThreadPool {
     shared: *u8,
     mutex: sync::Mutex,
@@ -199,6 +305,163 @@ extend ThreadPool {
         __sync_mutex_unlock(sh.mutex_raw)
     }
 
+    // Parallel map on this pool: the mapper runs on the pool workers, results come back in index order.
+    pub fun map_i64(self, count: u64, mapper: par::MapI64Fn, ctx: *u8) -> Vec<i64> {
+        mut out := Vec<i64>()
+        when count == (0 as u64) { return out }
+        buf := par::alloc_zero(count, 8 as u64)
+        mc_mem := par::alloc_zero(1 as u64, sizeof(PoolMapCtx))
+        mc := mc_mem as *PoolMapCtx
+        mc.mapper = mapper as *u8
+        mc.user_ctx = ctx
+        mc.out_ptr = buf
+        self.for_range(0 as u64, count, pool_map_i64_worker, mc_mem)
+        mut i: u64 = 0
+        while i < count {
+            p := ((buf as u64) + i * (8 as u64)) as *i64
+            out.push(*p)
+            i += (1 as u64)
+        }
+        par::free_mem(mc_mem)
+        par::free_mem(buf)
+        return out
+    }
+
+    pub fun map_f64(self, count: u64, mapper: par::MapF64Fn, ctx: *u8) -> Vec<f64> {
+        mut out := Vec<f64>()
+        when count == (0 as u64) { return out }
+        buf := par::alloc_zero(count, 8 as u64)
+        mc_mem := par::alloc_zero(1 as u64, sizeof(PoolMapCtx))
+        mc := mc_mem as *PoolMapCtx
+        mc.mapper = mapper as *u8
+        mc.user_ctx = ctx
+        mc.out_ptr = buf
+        self.for_range(0 as u64, count, pool_map_f64_worker, mc_mem)
+        mut i: u64 = 0
+        while i < count {
+            p := ((buf as u64) + i * (8 as u64)) as *f64
+            out.push(*p)
+            i += (1 as u64)
+        }
+        par::free_mem(mc_mem)
+        par::free_mem(buf)
+        return out
+    }
+
+    // Parallel reduce on this pool: each chunk folds its slice from the identity into its own slot, then the
+    // slots fold in chunk order, so the result is deterministic for any reducer.
+    pub fun reduce_i64(self, count: u64, mapper: par::MapI64Fn, identity: i64, reducer: par::ReduceI64Fn, ctx: *u8) -> i64 {
+        when count == (0 as u64) { return identity }
+        mut grain := count / ((self.n_threads as u64) * (8 as u64))
+        when grain < (1 as u64) { grain = 1 as u64 }
+        chunks := (count + grain - (1 as u64)) / grain
+        slots := par::alloc_zero(chunks, 8 as u64)
+        rc_mem := par::alloc_zero(1 as u64, sizeof(PoolReduceI64Ctx))
+        rc := rc_mem as *PoolReduceI64Ctx
+        rc.mapper = mapper as *u8
+        rc.reducer = reducer as *u8
+        rc.user_ctx = ctx
+        rc.identity = identity
+        rc.slots = slots
+        rc.grain = grain
+        self.for_chunks(count, grain, pool_reduce_i64_chunk, rc_mem)
+        mut total := identity
+        mut idx: u64 = 0
+        while idx < chunks {
+            sp := ((slots as u64) + idx * (8 as u64)) as *i64
+            total = reducer(total, *sp)
+            idx += (1 as u64)
+        }
+        par::free_mem(rc_mem)
+        par::free_mem(slots)
+        return total
+    }
+
+    pub fun reduce_f64(self, count: u64, mapper: par::MapF64Fn, identity: f64, reducer: par::ReduceF64Fn, ctx: *u8) -> f64 {
+        when count == (0 as u64) { return identity }
+        mut grain := count / ((self.n_threads as u64) * (8 as u64))
+        when grain < (1 as u64) { grain = 1 as u64 }
+        chunks := (count + grain - (1 as u64)) / grain
+        slots := par::alloc_zero(chunks, 8 as u64)
+        rc_mem := par::alloc_zero(1 as u64, sizeof(PoolReduceF64Ctx))
+        rc := rc_mem as *PoolReduceF64Ctx
+        rc.mapper = mapper as *u8
+        rc.reducer = reducer as *u8
+        rc.user_ctx = ctx
+        rc.identity = identity
+        rc.slots = slots
+        rc.grain = grain
+        self.for_chunks(count, grain, pool_reduce_f64_chunk, rc_mem)
+        mut total := identity
+        mut idx: u64 = 0
+        while idx < chunks {
+            sp := ((slots as u64) + idx * (8 as u64)) as *f64
+            total = reducer(total, *sp)
+            idx += (1 as u64)
+        }
+        par::free_mem(rc_mem)
+        par::free_mem(slots)
+        return total
+    }
+
+    // The smallest index in [0, count) whose predicate is nonzero, or -1. Workers skip the predicate once
+    // their index cannot beat the best found so far.
+    pub fun find_first_i64(self, count: u64, pred: par::PredI64Fn, ctx: *u8) -> i64 {
+        when count == (0 as u64) { return (-1 as i64) }
+        mem := par::alloc_zero(1 as u64, sizeof(PoolSearchCtx))
+        sc := mem as *PoolSearchCtx
+        sc.pred = pred as *u8
+        sc.user_ctx = ctx
+        sc.best = 18446744073709551615 as u64
+        self.for_range(0 as u64, count, pool_search_worker, mem)
+        best := sc.best
+        par::free_mem(mem)
+        when best == (18446744073709551615 as u64) { return (-1 as i64) }
+        return best as i64
+    }
+
+    pub fun find_first_f64(self, count: u64, pred: par::PredF64Fn, ctx: *u8) -> i64 {
+        when count == (0 as u64) { return (-1 as i64) }
+        mem := par::alloc_zero(1 as u64, sizeof(PoolSearchCtx))
+        sc := mem as *PoolSearchCtx
+        sc.pred = pred as *u8
+        sc.user_ctx = ctx
+        sc.best = 18446744073709551615 as u64
+        self.for_range(0 as u64, count, pool_search_worker, mem)
+        best := sc.best
+        par::free_mem(mem)
+        when best == (18446744073709551615 as u64) { return (-1 as i64) }
+        return best as i64
+    }
+
+    pub fun any_i64(self, count: u64, pred: par::PredI64Fn, ctx: *u8) -> bool {
+        return self.find_first_i64(count, pred, ctx) >= (0 as i64)
+    }
+
+    pub fun any_f64(self, count: u64, pred: par::PredF64Fn, ctx: *u8) -> bool {
+        return self.find_first_f64(count, pred, ctx) >= (0 as i64)
+    }
+
+    pub fun all_i64(self, count: u64, pred: par::PredI64Fn, ctx: *u8) -> bool {
+        mem := par::alloc_zero(1 as u64, sizeof(PoolNegPredCtx))
+        nc := mem as *PoolNegPredCtx
+        nc.pred = pred as *u8
+        nc.user_ctx = ctx
+        found := self.find_first_i64(count, pool_neg_pred, mem)
+        par::free_mem(mem)
+        return found < (0 as i64)
+    }
+
+    pub fun all_f64(self, count: u64, pred: par::PredF64Fn, ctx: *u8) -> bool {
+        mem := par::alloc_zero(1 as u64, sizeof(PoolNegPredCtx))
+        nc := mem as *PoolNegPredCtx
+        nc.pred = pred as *u8
+        nc.user_ctx = ctx
+        found := self.find_first_f64(count, pool_neg_pred, mem)
+        par::free_mem(mem)
+        return found < (0 as i64)
+    }
+
     pub fun shutdown(mut self) {
         when self.stopped { return }
         self.stopped = true
@@ -270,4 +533,59 @@ fun test_thread_pool_reuse() {
     assert(*(((m4 as u64) + (255 as u64) * (4 as u64)) as *u32) == (265 as u32))
     par::free_mem(m4)
     tp4.shutdown()
+}
+
+fun test_pool_cube(i: u64, _ctx: *u8) -> i64 {
+    x := i as i64
+    return x * x * x
+}
+
+fun test_pool_half(i: u64, _ctx: *u8) -> f64 {
+    return (i as f64) * 0.5
+}
+
+fun test_pool_add_i64(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fun test_pool_add_f64(a: f64, b: f64) -> f64 {
+    return a + b
+}
+
+fun test_pool_pred_eq42(i: u64, _ctx: *u8) -> i64 {
+    when i == (42 as u64) { return (1 as i64) }
+    return (0 as i64)
+}
+
+fun test_pool_pred_lt100(i: u64, _ctx: *u8) -> i64 {
+    when i < (100 as u64) { return (1 as i64) }
+    return (0 as i64)
+}
+
+#[test]
+fun test_thread_pool_map_reduce_search() {
+    mut pool := ThreadPool::new(4 as u32)
+    cubes := pool.map_i64(100 as u64, test_pool_cube, 0 as *u8)
+    assert(cubes.len() == (100 as u64))
+    assert(cubes[9] == (729 as i64))
+    halves := pool.map_f64(4 as u64, test_pool_half, 0 as *u8)
+    assert(halves[3] == 1.5)
+    sum_cubes := pool.reduce_i64(1000 as u64, test_pool_cube, (0 as i64), test_pool_add_i64, 0 as *u8)
+    assert(sum_cubes == (249500250000 as i64))
+    sum_halves := pool.reduce_f64(4 as u64, test_pool_half, 0.0, test_pool_add_f64, 0 as *u8)
+    assert(sum_halves == 3.0)
+    assert(pool.find_first_i64(200 as u64, test_pool_pred_eq42, 0 as *u8) == (42 as i64))
+    assert(pool.find_first_i64(10 as u64, test_pool_pred_eq42, 0 as *u8) == (-1 as i64))
+    assert(pool.find_first_f64(200 as u64, test_pool_pred_eq42, 0 as *u8) == (42 as i64))
+    assert(pool.any_i64(200 as u64, test_pool_pred_eq42, 0 as *u8))
+    assert(pool.all_i64(10 as u64, test_pool_pred_lt100, 0 as *u8))
+    assert(pool.all_i64(200 as u64, test_pool_pred_lt100, 0 as *u8) == false)
+    assert(pool.all_f64(0 as u64, test_pool_pred_eq42, 0 as *u8))
+    pool.shutdown()
+
+    mut one := ThreadPool::new(1 as u32)
+    assert(one.find_first_i64(200 as u64, test_pool_pred_eq42, 0 as *u8) == (42 as i64))
+    one_cubes := one.map_i64(10 as u64, test_pool_cube, 0 as *u8)
+    assert(one_cubes[3] == (27 as i64))
+    one.shutdown()
 }

@@ -10,9 +10,19 @@ One-shot parallel loops, fork-join, map, and reduce primitives.
 - `for_chunks_threads(threads: u32, total: u64, chunk_size: u64, worker: ChunkWorker, ctx: *u8)`
 - `join(fn_a: TaskFn, ctx_a: *u8, fn_b: TaskFn, ctx_b: *u8) -> JoinPair`
 - `map_i64(count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64>`
+- `map_i64_threads(threads: u32, count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64>`
 - `map_f64(count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64>`
+- `map_f64_threads(threads: u32, count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64>`
 - `reduce_i64(count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64`
+- `reduce_i64_threads(threads: u32, count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64`
 - `reduce_f64(count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64`
+- `reduce_f64_threads(threads: u32, count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64`
+- `find_first_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> i64` — smallest index with a nonzero predicate, or -1; workers stop once their next chunk cannot beat the best index found
+- `find_first_i64_threads(threads: u32, count: u64, pred: PredI64Fn, ctx: *u8) -> i64`
+- `find_first_f64(count: u64, pred: PredF64Fn, ctx: *u8) -> i64`
+- `find_first_f64_threads(threads: u32, count: u64, pred: PredF64Fn, ctx: *u8) -> i64`
+- `any_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> bool` / `any_f64(...)` — early exit on the first hit
+- `all_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> bool` / `all_f64(...)` — early exit on the first miss
 - `alloc_zero(count: u64, size: u64) -> *u8` / `free_mem(block: *u8)`
 
 ## Example (`map_i64` & `reduce_i64`)

@@ -17,8 +17,8 @@ dependencies:
 
 | Module | Summary |
 | --- | --- |
-| `rpar::par` | Fork-join and one-shot parallel primitives (`for_range`, `for_chunks`, `join`, `map_i64`, `map_f64`, `reduce_i64`, `reduce_f64`) |
-| `rpar::pool` | Reusable persistent `ThreadPool` (`ThreadPool::auto()`, `ThreadPool::new(threads)`, `for_range`, `for_chunks`, `shutdown`) |
+| `rpar::par` | Fork-join and one-shot parallel primitives (`for_range`, `for_chunks`, `join`, `map_i64`, `map_f64`, `reduce_i64`, `reduce_f64`, `find_first_i64`/`f64`, `any_*`, `all_*` with early exit) |
+| `rpar::pool` | Reusable persistent `ThreadPool` (`ThreadPool::auto()`, `ThreadPool::new(threads)`, `for_range`, `for_chunks`, `map_*`, `reduce_*`, `find_first_*`, `any_*`, `all_*`, `shutdown`) |
 
 > **Important:** Worker callbacks passed to `rpar` (`RangeWorker`, `ChunkWorker`, `TaskFn`, `MapI64Fn`, `MapF64Fn`, `ReduceI64Fn`, `ReduceF64Fn`) must be declared with `extern "C" fun(...)` so they match the native C ABI across worker threads.
 
@@ -109,6 +109,8 @@ fun main() {
 - `MapF64Fn = extern "C" fun(u64, *u8) -> f64`
 - `ReduceI64Fn = extern "C" fun(i64, i64) -> i64`
 - `ReduceF64Fn = extern "C" fun(f64, f64) -> f64`
+- `PredI64Fn = extern "C" fun(u64, *u8) -> i64` (nonzero is true)
+- `PredF64Fn = extern "C" fun(u64, *u8) -> i64` (nonzero is true)
 
 ### `rpar::par`
 - `default_threads() -> u32`
@@ -118,9 +120,19 @@ fun main() {
 - `for_chunks_threads(threads: u32, total: u64, chunk_size: u64, worker: ChunkWorker, ctx: *u8)`
 - `join(fn_a: TaskFn, ctx_a: *u8, fn_b: TaskFn, ctx_b: *u8) -> JoinPair`
 - `map_i64(count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64>`
+- `map_i64_threads(threads: u32, count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64>`
 - `map_f64(count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64>`
+- `map_f64_threads(threads: u32, count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64>`
 - `reduce_i64(count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64`
+- `reduce_i64_threads(threads: u32, count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64`
 - `reduce_f64(count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64`
+- `reduce_f64_threads(threads: u32, count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64`
+- `find_first_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> i64` (smallest matching index, or -1; stops early)
+- `find_first_i64_threads(threads: u32, count: u64, pred: PredI64Fn, ctx: *u8) -> i64`
+- `find_first_f64(count: u64, pred: PredF64Fn, ctx: *u8) -> i64`
+- `find_first_f64_threads(threads: u32, count: u64, pred: PredF64Fn, ctx: *u8) -> i64`
+- `any_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> bool` / `any_f64(...)`
+- `all_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> bool` / `all_f64(...)`
 - `alloc_zero(count: u64, size: u64) -> *u8` / `free_mem(block: *u8)`
 
 ### `rpar::pool`
@@ -129,6 +141,10 @@ fun main() {
 - `pool.threads() -> u32`
 - `pool.for_range(start: u64, end: u64, worker: par::RangeWorker, ctx: *u8)`
 - `pool.for_chunks(total: u64, chunk_size: u64, worker: par::ChunkWorker, ctx: *u8)`
+- `pool.map_i64(count: u64, mapper: par::MapI64Fn, ctx: *u8) -> Vec<i64>` / `pool.map_f64(...)`
+- `pool.reduce_i64(count: u64, mapper: par::MapI64Fn, identity: i64, reducer: par::ReduceI64Fn, ctx: *u8) -> i64` / `pool.reduce_f64(...)` (deterministic: chunk partials fold in chunk order)
+- `pool.find_first_i64(count: u64, pred: par::PredI64Fn, ctx: *u8) -> i64` / `pool.find_first_f64(...)`
+- `pool.any_i64(...)` / `pool.any_f64(...)` / `pool.all_i64(...)` / `pool.all_f64(...)`
 - `pool.shutdown()`
 
 ## Documentation

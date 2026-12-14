@@ -23,6 +23,9 @@ pub type MapI64Fn = extern "C" fun(u64, *u8) -> i64
 pub type MapF64Fn = extern "C" fun(u64, *u8) -> f64
 pub type ReduceI64Fn = extern "C" fun(i64, i64) -> i64
 pub type ReduceF64Fn = extern "C" fun(f64, f64) -> f64
+// A search predicate over an index: nonzero is true.
+pub type PredI64Fn = extern "C" fun(u64, *u8) -> i64
+pub type PredF64Fn = extern "C" fun(u64, *u8) -> i64
 
 pub struct JoinPair {
     pub a: *u8,
@@ -82,6 +85,8 @@ fun chunk_thread_entry(arg: *u8) -> *u8 {
 }
 
 pub fun default_threads() -> u32 {
+    cpus := system::cpu_count()
+    when cpus > (0 as u32) { return cpus }
     when system::os() == "windows" {
         k32 := load_library("kernel32.dll")
         when !pointer_is_null(k32) {
@@ -216,6 +221,10 @@ fun map_i64_worker(i: u64, raw: *u8) {
 }
 
 pub fun map_i64(count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64> {
+    return map_i64_threads(default_threads(), count, mapper, ctx)
+}
+
+pub fun map_i64_threads(threads: u32, count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64> {
     mut out := Vec<i64>()
     when count == (0 as u64) { return out }
     buf := calloc(count, 8 as u64)
@@ -225,7 +234,7 @@ pub fun map_i64(count: u64, mapper: MapI64Fn, ctx: *u8) -> Vec<i64> {
     mc.user_ctx = ctx
     mc.out_ptr = buf
 
-    for_range(0 as u64, count, map_i64_worker, mc_mem)
+    for_range_threads(threads, 0 as u64, count, map_i64_worker, mc_mem)
 
     mut i: u64 = 0
     while i < count {
@@ -254,6 +263,10 @@ fun map_f64_worker(i: u64, raw: *u8) {
 }
 
 pub fun map_f64(count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64> {
+    return map_f64_threads(default_threads(), count, mapper, ctx)
+}
+
+pub fun map_f64_threads(threads: u32, count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64> {
     mut out := Vec<f64>()
     when count == (0 as u64) { return out }
     buf := calloc(count, 8 as u64)
@@ -263,7 +276,7 @@ pub fun map_f64(count: u64, mapper: MapF64Fn, ctx: *u8) -> Vec<f64> {
     mc.user_ctx = ctx
     mc.out_ptr = buf
 
-    for_range(0 as u64, count, map_f64_worker, mc_mem)
+    for_range_threads(threads, 0 as u64, count, map_f64_worker, mc_mem)
 
     mut i: u64 = 0
     while i < count {
@@ -315,8 +328,12 @@ fun reduce_i64_entry(raw: *u8) -> *u8 {
 }
 
 pub fun reduce_i64(count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64 {
+    return reduce_i64_threads(default_threads(), count, mapper, identity, reducer, ctx)
+}
+
+pub fun reduce_i64_threads(threads: u32, count: u64, mapper: MapI64Fn, identity: i64, reducer: ReduceI64Fn, ctx: *u8) -> i64 {
     when count == (0 as u64) { return identity }
-    mut n_threads := default_threads()
+    mut n_threads := threads
     when (n_threads as u64) > count { n_threads = count as u32 }
     mut grain := count / ((n_threads as u64) * (8 as u64))
     when grain < (1 as u64) { grain = 1 as u64 }
@@ -407,8 +424,12 @@ fun reduce_f64_entry(raw: *u8) -> *u8 {
 }
 
 pub fun reduce_f64(count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64 {
+    return reduce_f64_threads(default_threads(), count, mapper, identity, reducer, ctx)
+}
+
+pub fun reduce_f64_threads(threads: u32, count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF64Fn, ctx: *u8) -> f64 {
     when count == (0 as u64) { return identity }
-    mut n_threads := default_threads()
+    mut n_threads := threads
     when (n_threads as u64) > count { n_threads = count as u32 }
     mut grain := count / ((n_threads as u64) * (8 as u64))
     when grain < (1 as u64) { grain = 1 as u64 }
@@ -458,6 +479,158 @@ pub fun reduce_f64(count: u64, mapper: MapF64Fn, identity: f64, reducer: ReduceF
     free(slots)
     free(st_mem)
     return total
+}
+
+#[repr(C)]
+struct SearchState {
+    next: u64,
+    best: u64,
+    total: u64,
+    grain: u64,
+    pred: *u8,
+    user_ctx: *u8,
+}
+
+#[repr(C)]
+struct SearchArg {
+    state: *SearchState,
+}
+
+// Records `i` in the shared best index (an atomic minimum) when it is smaller than the current best.
+fun search_note_best(best_ptr: *u8, i: u64) {
+    mut cur := __atomic_load64(best_ptr)
+    while i < cur {
+        prev := __atomic_cas64(best_ptr, cur, i)
+        when prev == cur { break }
+        cur = prev
+    }
+}
+
+fun search_entry(raw: *u8) -> *u8 {
+    arg := raw as *SearchArg
+    st := arg.state
+    pred := st.pred as PredI64Fn
+    best_ptr := ((st as u64) + (8 as u64)) as *u8
+    loop {
+        from := __atomic_add64(st as *u8, st.grain)
+        when from >= st.total { break }
+        // Chunks are issued in order: once a chunk starts at or past the best index, nothing later can beat it.
+        when from >= __atomic_load64(best_ptr) { break }
+        mut to := from + st.grain
+        when to > st.total { to = st.total }
+        mut i := from
+        while i < to {
+            when pred(i, st.user_ctx) != (0 as i64) {
+                search_note_best(best_ptr, i)
+                // Indices only grow inside this chunk, so no later hit in it can improve the best.
+                break
+            }
+            i += (1 as u64)
+        }
+    }
+    return 0 as *u8
+}
+
+// The smallest index in [0, count) whose predicate is nonzero, or -1. Workers grab chunks in order and
+// stop once their next chunk cannot beat the best index found so far.
+fun search_first(count: u64, threads: u32, pred: *u8, ctx: *u8) -> i64 {
+    when count == (0 as u64) { return (-1 as i64) }
+    mut n_threads := when threads == (0 as u32) { 1 as u32 } else { threads }
+    when (n_threads as u64) > count { n_threads = count as u32 }
+    mut grain := count / ((n_threads as u64) * (8 as u64))
+    when grain < (1 as u64) { grain = 1 as u64 }
+
+    st_mem := calloc(1 as u64, sizeof(SearchState))
+    st := st_mem as *SearchState
+    st.next = 0 as u64
+    st.best = 18446744073709551615 as u64
+    st.total = count
+    st.grain = grain
+    st.pred = pred
+    st.user_ctx = ctx
+    arg_mem := calloc(1 as u64, sizeof(SearchArg))
+    arg := arg_mem as *SearchArg
+    arg.state = st
+
+    mut handles := Vec<sync::JoinHandle>()
+    mut t: u32 = 1
+    while t < n_threads {
+        handles.push(sync::JoinHandle::spawn(search_entry, arg_mem))
+        t += (1 as u32)
+    }
+    _ := search_entry(arg_mem)
+
+    mut hi: u64 = 0
+    while hi < handles.len() {
+        _ := __sync_join_wait(handles[hi].record)
+        hi += (1 as u64)
+    }
+
+    best := st.best
+    free(arg_mem)
+    free(st_mem)
+    when best == (18446744073709551615 as u64) { return (-1 as i64) }
+    return best as i64
+}
+
+pub fun find_first_i64_threads(threads: u32, count: u64, pred: PredI64Fn, ctx: *u8) -> i64 {
+    return search_first(count, threads, pred as *u8, ctx)
+}
+
+pub fun find_first_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> i64 {
+    return search_first(count, default_threads(), pred as *u8, ctx)
+}
+
+pub fun find_first_f64_threads(threads: u32, count: u64, pred: PredF64Fn, ctx: *u8) -> i64 {
+    return search_first(count, threads, pred as *u8, ctx)
+}
+
+pub fun find_first_f64(count: u64, pred: PredF64Fn, ctx: *u8) -> i64 {
+    return search_first(count, default_threads(), pred as *u8, ctx)
+}
+
+#[repr(C)]
+struct NegPredCtx {
+    pred: *u8,
+    user_ctx: *u8,
+}
+
+fun neg_pred(i: u64, raw: *u8) -> i64 {
+    c := raw as *NegPredCtx
+    p := c.pred as PredI64Fn
+    when p(i, c.user_ctx) != (0 as i64) { return (0 as i64) }
+    return (1 as i64)
+}
+
+// Whether any index in [0, count) satisfies the predicate. Stops early once one is found.
+pub fun any_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> bool {
+    return find_first_i64(count, pred, ctx) >= (0 as i64)
+}
+
+pub fun any_f64(count: u64, pred: PredF64Fn, ctx: *u8) -> bool {
+    return find_first_f64(count, pred, ctx) >= (0 as i64)
+}
+
+// Whether every index in [0, count) satisfies the predicate (vacuously true for count 0). Stops early
+// at the first index that does not.
+pub fun all_i64(count: u64, pred: PredI64Fn, ctx: *u8) -> bool {
+    mem := calloc(1 as u64, sizeof(NegPredCtx))
+    nc := mem as *NegPredCtx
+    nc.pred = pred as *u8
+    nc.user_ctx = ctx
+    found := find_first_i64(count, neg_pred, mem)
+    free(mem)
+    return found < (0 as i64)
+}
+
+pub fun all_f64(count: u64, pred: PredF64Fn, ctx: *u8) -> bool {
+    mem := calloc(1 as u64, sizeof(NegPredCtx))
+    nc := mem as *NegPredCtx
+    nc.pred = pred as *u8
+    nc.user_ctx = ctx
+    found := find_first_f64(count, neg_pred, mem)
+    free(mem)
+    return found < (0 as i64)
 }
 
 fun test_square_map(i: u64, _ctx: *u8) -> i64 {
@@ -515,4 +688,50 @@ fun test_rpar_for_chunks_join_map_reduce() {
     pair := join(test_task_a, 5 as *u8, test_task_b, 7 as *u8)
     assert((pair.a as u64) == (15 as u64))
     assert((pair.b as u64) == (27 as u64))
+}
+
+fun test_pred_mult7(i: u64, _ctx: *u8) -> i64 {
+    when i % (7 as u64) == (0 as u64) { return (1 as i64) }
+    return (0 as i64)
+}
+
+fun test_pred_eq42(i: u64, _ctx: *u8) -> i64 {
+    when i == (42 as u64) { return (1 as i64) }
+    return (0 as i64)
+}
+
+fun test_pred_lt100(i: u64, _ctx: *u8) -> i64 {
+    when i < (100 as u64) { return (1 as i64) }
+    return (0 as i64)
+}
+
+fun test_pred_f64_mult7(i: u64, _ctx: *u8) -> i64 {
+    when i % (7 as u64) == (0 as u64) { return (1 as i64) }
+    return (0 as i64)
+}
+
+#[test]
+fun test_rpar_search_and_threads() {
+    cpus := system::cpu_count()
+    when cpus > (0 as u32) {
+        assert(default_threads() == cpus)
+    }
+    squares2 := map_i64_threads(2 as u32, 200 as u64, test_square_map, 0 as *u8)
+    assert(squares2[12] == (144 as i64))
+    assert(squares2[199] == (39601 as i64))
+    red := reduce_i64_threads(3 as u32, 10 as u64, test_square_map, (0 as i64), test_add_i64, 0 as *u8)
+    assert(red == (285 as i64))
+    assert(find_first_i64(200 as u64, test_pred_mult7, 0 as *u8) == (0 as i64))
+    assert(find_first_i64(200 as u64, test_pred_eq42, 0 as *u8) == (42 as i64))
+    assert(find_first_i64(10 as u64, test_pred_eq42, 0 as *u8) == (-1 as i64))
+    assert(find_first_i64(0 as u64, test_pred_mult7, 0 as *u8) == (-1 as i64))
+    assert(find_first_i64_threads(1 as u32, 200 as u64, test_pred_eq42, 0 as *u8) == (42 as i64))
+    assert(find_first_f64(200 as u64, test_pred_f64_mult7, 0 as *u8) == (0 as i64))
+    assert(any_i64(200 as u64, test_pred_eq42, 0 as *u8))
+    assert(any_i64(10 as u64, test_pred_eq42, 0 as *u8) == false)
+    assert(any_f64(50 as u64, test_pred_f64_mult7, 0 as *u8))
+    assert(all_i64(10 as u64, test_pred_lt100, 0 as *u8))
+    assert(all_i64(200 as u64, test_pred_lt100, 0 as *u8) == false)
+    assert(all_i64(0 as u64, test_pred_eq42, 0 as *u8))
+    assert(all_f64(200 as u64, test_pred_f64_mult7, 0 as *u8) == false)
 }

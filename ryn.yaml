@@ -1,8 +1,9 @@
 name: rpar
-version: 0.1.5
+version: 0.2.0
 owner: v3nn7
-description: Rayon-style data parallelism and a persistent thread pool for Ryn
+description: Rayon-style data parallelism and a persistent thread pool for Ryn: parallel loops, map/reduce, early-exit search, work-stealing chunks
 license: MPL-2.0
+keywords: [parallel, threads, concurrency, thread-pool, rayon, multithreading, cpu, gamedev]
 dependencies: {}
 build:
   optimize: speed
